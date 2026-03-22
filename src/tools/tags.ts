@@ -1,26 +1,16 @@
 import { z } from "zod";
-import { eq } from "drizzle-orm";
-import { v7 as uuidv7 } from "uuid";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Database } from "../db/connection.js";
-import { tags } from "../db/schema.js";
+import { ServiceError, listTags, createTag, deleteTag } from "../services/index.js";
 
 export function registerTagTools(server: McpServer, db: Database) {
   // --- list_tags ---
   server.tool("list_tags", "List all tags", {}, async () => {
     try {
-      const rows = await db
-        .select({
-          id: tags.id,
-          name: tags.name,
-          createdAt: tags.createdAt,
-        })
-        .from(tags)
-        .orderBy(tags.name);
-
+      const result = await listTags(db);
       return {
         content: [
-          { type: "text" as const, text: JSON.stringify(rows, null, 2) },
+          { type: "text" as const, text: JSON.stringify(result, null, 2) },
         ],
       };
     } catch (err) {
@@ -45,38 +35,22 @@ export function registerTagTools(server: McpServer, db: Database) {
     },
     async ({ name }) => {
       try {
-        const id = uuidv7();
-        const inserted = await db
-          .insert(tags)
-          .values({ id, name })
-          .onConflictDoNothing({ target: tags.name })
-          .returning({ id: tags.id });
-
-        if (inserted.length === 0) {
-          const existing = await db
-            .select({ id: tags.id })
-            .from(tags)
-            .where(eq(tags.name, name));
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text" as const,
-                text: `Tag with name "${name}" already exists (id: ${existing[0]?.id ?? "unknown"})`,
-              },
-            ],
-          };
-        }
-
+        const result = await createTag(db, { name });
         return {
           content: [
             {
               type: "text" as const,
-              text: JSON.stringify({ id: inserted[0].id, name }),
+              text: JSON.stringify(result),
             },
           ],
         };
       } catch (err) {
+        if (err instanceof ServiceError) {
+          return {
+            isError: true,
+            content: [{ type: "text" as const, text: err.message }],
+          };
+        }
         return {
           isError: true,
           content: [
@@ -99,30 +73,22 @@ export function registerTagTools(server: McpServer, db: Database) {
     },
     async ({ id }) => {
       try {
-        const tag = await db
-          .select({ id: tags.id, name: tags.name })
-          .from(tags)
-          .where(eq(tags.id, id));
-
-        if (tag.length === 0) {
-          return {
-            isError: true,
-            content: [{ type: "text" as const, text: `Tag not found: ${id}` }],
-          };
-        }
-
-        // Delete the tag - transaction_tags will cascade automatically via FK
-        await db.delete(tags).where(eq(tags.id, id));
-
+        const result = await deleteTag(db, { id });
         return {
           content: [
             {
               type: "text" as const,
-              text: `Deleted tag "${tag[0].name}" (${id})`,
+              text: result.message,
             },
           ],
         };
       } catch (err) {
+        if (err instanceof ServiceError) {
+          return {
+            isError: true,
+            content: [{ type: "text" as const, text: err.message }],
+          };
+        }
         return {
           isError: true,
           content: [

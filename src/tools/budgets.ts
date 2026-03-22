@@ -1,10 +1,12 @@
 import { z } from "zod";
-import { and, eq, gte, lt, inArray, sql as dsql } from "drizzle-orm";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Database } from "../db/connection.js";
-import { budgets, categories, transactions } from "../db/schema.js";
-import { v7 as uuidv7 } from "uuid";
-import { isValidISODate } from "../lib/dateUtils.js";
+import {
+  ServiceError,
+  setBudget,
+  getBudgetStatus,
+  deleteBudget,
+} from "../services/index.js";
 
 export function registerBudgetTools(server: McpServer, db: Database) {
   // --- set_budget ---
@@ -26,84 +28,22 @@ export function registerBudgetTools(server: McpServer, db: Database) {
     },
     async (params) => {
       try {
-        // Verify category exists and is an expense type (budgets track spending)
-        const [cat] = await db
-          .select({ id: categories.id, type: categories.type })
-          .from(categories)
-          .where(eq(categories.id, params.category_id))
-          .limit(1);
-
-        if (!cat) {
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text" as const,
-                text: `Category ${params.category_id} not found`,
-              },
-            ],
-          };
-        }
-
-        if (cat.type !== "expense") {
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text" as const,
-                text: `Budgets can only be set on expense categories, not income categories`,
-              },
-            ],
-          };
-        }
-
-        // Reject non-date-only inputs (datetimes are not valid per tool contract)
-        if (
-          !/^\d{4}-\d{2}-\d{2}$/.test(params.start_date) ||
-          !isValidISODate(params.start_date)
-        ) {
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text" as const,
-                text: "Invalid start_date: must be ISO 8601 (YYYY-MM-DD)",
-              },
-            ],
-          };
-        }
-        // Normalize start_date to first of the month to enforce one budget per category per month
-        const parsedDate = new Date(params.start_date);
-        const normalizedStartDate = `${parsedDate.getUTCFullYear()}-${String(parsedDate.getUTCMonth() + 1).padStart(2, "0")}-01`;
-
-        // Upsert: atomically create or update budget for this category/month
-        const newId = uuidv7();
-        const [row] = await db
-          .insert(budgets)
-          .values({
-            id: newId,
-            categoryId: params.category_id,
-            amount: params.amount.toFixed(4),
-            period: "monthly",
-            startDate: normalizedStartDate,
-          })
-          .onConflictDoUpdate({
-            target: [budgets.categoryId, budgets.startDate],
-            set: { amount: params.amount.toFixed(4) },
-          })
-          .returning();
-
-        const action = row.id === newId ? "created" : "updated";
-
+        const result = await setBudget(db, params);
         return {
           content: [
             {
               type: "text" as const,
-              text: JSON.stringify({ ...row, _action: action }, null, 2),
+              text: JSON.stringify(result, null, 2),
             },
           ],
         };
       } catch (err) {
+        if (err instanceof ServiceError) {
+          return {
+            isError: true,
+            content: [{ type: "text" as const, text: err.message }],
+          };
+        }
         return {
           isError: true,
           content: [
@@ -136,162 +76,22 @@ export function registerBudgetTools(server: McpServer, db: Database) {
     },
     async (params) => {
       try {
-        // Determine the month range
-        let year: number;
-        let month: number;
-
-        if (params.month) {
-          if (!/^\d{4}-\d{2}$/.test(params.month)) {
-            return {
-              isError: true,
-              content: [
-                {
-                  type: "text" as const,
-                  text: "Invalid month format: expected YYYY-MM",
-                },
-              ],
-            };
-          }
-          const parts = params.month.split("-");
-          year = parseInt(parts[0], 10);
-          month = parseInt(parts[1], 10);
-          if (month < 1 || month > 12) {
-            return {
-              isError: true,
-              content: [
-                {
-                  type: "text" as const,
-                  text: "Invalid month: must be between 01 and 12",
-                },
-              ],
-            };
-          }
-        } else {
-          const now = new Date();
-          year = now.getUTCFullYear();
-          month = now.getUTCMonth() + 1;
-        }
-
-        const monthStart = new Date(Date.UTC(year, month - 1, 1));
-        const monthEnd = new Date(Date.UTC(year, month, 1));
-
-        // Derive string boundaries from the Date objects
-        const monthStartStr = monthStart.toISOString().slice(0, 10);
-        const monthEndStr = monthEnd.toISOString().slice(0, 10);
-
-        const budgetConditions = [
-          gte(budgets.startDate, monthStartStr),
-          lt(budgets.startDate, monthEndStr),
-        ];
-        if (params.category_id) {
-          budgetConditions.push(eq(budgets.categoryId, params.category_id));
-        }
-
-        const budgetRows = await db
-          .select({
-            id: budgets.id,
-            categoryId: budgets.categoryId,
-            categoryName: categories.name,
-            amount: budgets.amount,
-            period: budgets.period,
-            startDate: budgets.startDate,
-          })
-          .from(budgets)
-          .innerJoin(categories, eq(budgets.categoryId, categories.id))
-          .where(and(...budgetConditions));
-
-        if (budgetRows.length === 0) {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: JSON.stringify(
-                  {
-                    month: `${year}-${String(month).padStart(2, "0")}`,
-                    budgets: [],
-                    message: "No budgets found",
-                  },
-                  null,
-                  2,
-                ),
-              },
-            ],
-          };
-        }
-
-        // Get actual spending for each budgeted category in the month
-        const categoryIds = budgetRows.map((b) => b.categoryId);
-
-        const spendingRows = await db
-          .select({
-            categoryId: transactions.categoryId,
-            currency: transactions.currency,
-            totalSpent: dsql<string>`sum(abs(${transactions.amount}))`,
-          })
-          .from(transactions)
-          .where(
-            and(
-              inArray(transactions.categoryId, categoryIds),
-              gte(transactions.date, monthStart),
-              lt(transactions.date, monthEnd),
-              lt(transactions.amount, "0"),
-            ),
-          )
-          .groupBy(transactions.categoryId, transactions.currency);
-
-        // Build spending lookup: categoryId -> currency -> totalSpent
-        const spendingMap: Record<string, Record<string, number>> = {};
-        for (const row of spendingRows) {
-          if (!row.categoryId) continue;
-          if (!spendingMap[row.categoryId]) {
-            spendingMap[row.categoryId] = {};
-          }
-          spendingMap[row.categoryId][row.currency] = Number(row.totalSpent);
-        }
-
-        // Build status for each budget
-        const statuses = budgetRows.map((budget) => {
-          const spending = spendingMap[budget.categoryId] ?? {};
-          const budgetAmount = Number(budget.amount);
-
-          const currencies = Object.entries(spending).map(
-            ([currency, spent]) => ({
-              currency,
-              spent: spent.toFixed(4),
-              remaining: (budgetAmount - spent).toFixed(4),
-              percentUsed: ((spent / budgetAmount) * 100).toFixed(1),
-              overBudget: spent > budgetAmount,
-            }),
-          );
-
-          // currencies remains empty when there is no spending in the period
-
-          return {
-            budgetId: budget.id,
-            categoryId: budget.categoryId,
-            categoryName: budget.categoryName,
-            budgetAmount: budgetAmount.toFixed(4),
-            period: budget.period,
-            currencies,
-          };
-        });
-
+        const result = await getBudgetStatus(db, params);
         return {
           content: [
             {
               type: "text" as const,
-              text: JSON.stringify(
-                {
-                  month: `${year}-${String(month).padStart(2, "0")}`,
-                  budgets: statuses,
-                },
-                null,
-                2,
-              ),
+              text: JSON.stringify(result, null, 2),
             },
           ],
         };
       } catch (err) {
+        if (err instanceof ServiceError) {
+          return {
+            isError: true,
+            content: [{ type: "text" as const, text: err.message }],
+          };
+        }
         return {
           isError: true,
           content: [
@@ -314,26 +114,7 @@ export function registerBudgetTools(server: McpServer, db: Database) {
     },
     async (params) => {
       try {
-        const [existing] = await db
-          .select({ id: budgets.id })
-          .from(budgets)
-          .where(eq(budgets.id, params.id))
-          .limit(1);
-
-        if (!existing) {
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text" as const,
-                text: `Budget ${params.id} not found`,
-              },
-            ],
-          };
-        }
-
-        await db.delete(budgets).where(eq(budgets.id, params.id));
-
+        const result = await deleteBudget(db, { id: params.id });
         return {
           content: [
             {
@@ -343,6 +124,12 @@ export function registerBudgetTools(server: McpServer, db: Database) {
           ],
         };
       } catch (err) {
+        if (err instanceof ServiceError) {
+          return {
+            isError: true,
+            content: [{ type: "text" as const, text: err.message }],
+          };
+        }
         return {
           isError: true,
           content: [

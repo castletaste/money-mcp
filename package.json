@@ -5,7 +5,8 @@
   "type": "module",
   "main": "src/index.ts",
   "bin": {
-    "mcp-money": "./bin/mcp-money.js"
+    "mcp-money": "./bin/mcp-money.js",
+    "mcp-money-cli": "./bin/mcp-money-cli.js"
   },
   "files": [
     "bin/",

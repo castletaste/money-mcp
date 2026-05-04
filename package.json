@@ -34,7 +34,7 @@
     "@modelcontextprotocol/sdk": "^1.27.1",
     "drizzle-orm": "^0.45.1",
     "postgres": "^3.4.8",
-    "uuid": "^13.0.0",
+    "uuid": "^14.0.0",
     "zod": "^4.3.6"
   }
 }
